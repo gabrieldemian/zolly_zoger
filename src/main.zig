@@ -10,6 +10,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     _ = io;
 
+    // var threaded: std.Io.Threaded = .init(allocator, .{});
+    // const io = threaded.io();
+    // defer threaded.deinit();
+
     zolly_zoger.bencode.RECURSION_LIMIT = 3;
-    print("RECURSION_LIMIT {d}\n", .{zolly_zoger.bencode.RECURSION_LIMIT});
+    print("RECURSION_LIMIT {}\n", .{zolly_zoger.bencode.RECURSION_LIMIT});
 }

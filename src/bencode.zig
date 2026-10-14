@@ -37,7 +37,7 @@ fn size_of(comptime value: anytype) !usize {
             }
             return buf_len;
         },
-        inline .@"enum" => size_of(@intFromEnum(value)),
+        inline .@"enum" => size_of(@backingInt(value)),
         inline .@"struct" => |stru| {
             var count: usize = 2;
             for (stru.field_types) |t| {
@@ -93,7 +93,7 @@ fn size_of(comptime value: anytype) !usize {
 pub fn encode(comptime value: anytype, w: *Writer) !void {
     return switch (@typeInfo(@TypeOf(value))) {
         inline .int => try encode_int(value, w),
-        inline .@"enum" => try encode_int(@intFromEnum(value), w),
+        inline .@"enum" => try encode_int(@backingInt(value), w),
         inline .@"struct" => try encode_dict(value, w),
         inline .array => |arr| {
             // [32]u8 = string [:0]u8 = string
