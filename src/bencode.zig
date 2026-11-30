@@ -145,12 +145,12 @@ fn decode(comptime T: type, r: *Reader, arena: *Arena) !*T {
         },
         inline .pointer => |p| {
             // []u8
-            if (p.child == u8) return try decode_str(r);
+            if (p.child == u8) return try decode_str(r, arena);
             // *T or []T or [][]u8 or [][]Dict
             return switch (@typeInfo(p.child)) {
                 // [][32]u8
                 inline .array => |arr| {
-                    if (arr.child == u8) return try decode_str(r);
+                    if (arr.child == u8) return try decode_str(r, arena);
                     return try decode_list(arr.child, r, arena);
                 },
                 // [*]u8
@@ -237,7 +237,7 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
     //            ^
 
     while (r.buffer[r.seek] != 'e') {
-        const key = (try decode_str(r)).*;
+        const key = (try decode_str(r, arena)).*;
         // cursor at d3:foo
         //             ^
 
@@ -294,7 +294,7 @@ fn skip_value(r: *Reader) !void {
             }
             if (r.seek >= r.buffer.len) return Error.MalformedBuffer;
         },
-        '0'...'9' => _ = try decode_str(r),
+        '0'...'9' => _ = try decode_str_zc(r),
         else => return Error.InvalidCharacter,
     }
 }
@@ -342,8 +342,15 @@ fn decode_list(comptime Child: type, r: *Reader, arena: *Arena) !*[]Child {
     return &arr.items;
 }
 
+fn decode_str(r: *Reader, arena: *Arena) !*[]u8 {
+    const zc_ptr = (try decode_str_zc(r)).*;
+    const str_ptr = try arena.allocator().alloc(u8, zc_ptr.len);
+    @memcpy(str_ptr, zc_ptr);
+    return @constCast(&str_ptr);
+}
+
 /// Zero-copy string decoding, just return a slice into `r`.
-fn decode_str(r: *Reader) !*[]u8 {
+fn decode_str_zc(r: *Reader) !*[]u8 {
     const colon = mem.findScalar(
         u8,
         r.buffer[r.seek..],
@@ -787,8 +794,8 @@ test "decode_str_3" {
     defer arena.deinit();
     const encoded = "3:hih";
     var r = Reader.fixed(encoded);
-    const view = try decode([]u8, &r, &arena);
-    try expect(mem.eql(u8, view.*, "hih"));
+    const view = (try decode([]u8, &r, &arena)).*;
+    try expect(mem.eql(u8, view, "hih"));
     try expect(r.seek == encoded.len - 1);
 }
 
