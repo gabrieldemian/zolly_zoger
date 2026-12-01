@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const mem = std.mem;
+const meta = std.meta;
 const math = std.math;
 const Type = std.lang.Type;
 const print = std.debug.print;
@@ -133,6 +134,10 @@ fn decode(comptime T: type, r: *Reader, arena: *Arena) !*T {
             return val;
         },
         inline .@"struct" => try decode_dict(T, r, arena),
+        inline .@"union" => {
+            print("am i reaching union?\n", .{});
+            return try decode_union(T, r, arena);
+        },
         inline .array => |arr| {
             if (arr.sentinel() != null) return Error.NotSupported;
             // [32]u8 = string [:0]u8 = string
@@ -214,17 +219,42 @@ fn encode_int(value: anytype, w: *Writer) !void {
     try w.writeByte('e');
 }
 
+fn decode_union(comptime T: type, r: *Reader, arena: *Arena, key: []u8) !*T {
+    const my_union: *T = try arena.allocator().create(T);
+    const tag_ = meta.stringToEnum(meta.Tag(T), key);
+
+    if (tag_) |tag__| {
+        switch (tag__) {
+            inline else => |tag| {
+                // print("key {s}\n", .{key});
+                // print("tag_ {any}\n", .{tag_});
+                // print("@tagname {s}\n", .{@tagName(tag)});
+                const tag_type = @FieldType(T, @tagName(tag));
+                my_union.* = @unionInit(
+                    T,
+                    @tagName(tag),
+                    (try decode(tag_type, r, arena)).*,
+                );
+                return my_union;
+            },
+        }
+    }
+    return Error.MissingField;
+}
+
 /// Dicts are encoded as `d<str><val>e`.
 /// For example: `d3:fooi2ee`.
 fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
     try bump_recursion();
     defer dec_recursion();
 
-    if (r.seek >= r.buffer.len or r.buffer[r.seek] != 'd') return Error.MalformedBuffer;
+    if (r.seek >= r.buffer.len or r.buffer[r.seek] != 'd')
+        return Error.MalformedBuffer;
 
     var dict: *T = try arena.allocator().create(T);
     var seen: std.EnumSet(std.meta.FieldEnum(T)) = .empty;
     const s = @typeInfo(T).@"struct";
+    const F = meta.FieldEnum(T);
     var prev_key: ?[]const u8 = null;
 
     // cursor at d3:foo
@@ -253,24 +283,37 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
         }
         prev_key = key;
 
-        found: {
-            inline for (s.field_names, s.field_types) |n, ft| {
-                if (mem.eql(u8, n, key)) {
-                    const F = std.meta.FieldEnum(T);
+        var found = false;
+        inline for (s.field_names, s.field_types) |n, t| {
+            if (!seen.contains(@field(F, n))) {
+                if (@typeInfo(t) == .@"union") {
+                    @field(dict, n) = (try decode_union(t, r, arena, key)).*;
                     seen.insert(@field(F, n));
-                    @field(dict, n) = (try decode(ft, r, arena)).*;
-                    break :found;
+                    found = true;
+                    break;
+                }
+
+                // the key is a field of the struct `T`
+                if (mem.eql(u8, n, key)) {
+                    @field(dict, n) = (try decode(t, r, arena)).*;
+                    seen.insert(@field(F, n));
+                    found = true;
+                    break;
                 }
             }
-            try skip_value(r);
         }
 
-        if (r.seek + 1 >= r.buffer.len) return Error.MalformedBuffer;
+        // the key str didn't correspond to any key in the given struct `T`
+        if (!found) {
+            try skip_value(r);
+            if (r.seek + 1 >= r.buffer.len) return Error.MalformedBuffer;
+        }
+
         // advance to next key's first byte, or to the dict's 'e'
         // cursor at 3:foo
         //           ^
         r.toss(1);
-    }
+    } // end while (r.buffer[r.seek] != 'e')
 
     if (seen.count() != s.field_names.len) return Error.MissingField;
     return dict;
@@ -1115,9 +1158,17 @@ const File = struct {
     path: [][]u8,
 };
 
+const FilesOrLength = enum(u1) {
+    files,
+    length,
+};
+
 const Info = struct {
-    files: []File,
-    // length: u64,
+    // files: []File,
+    files_or_length: union(FilesOrLength) {
+        files: []File,
+        length: u64,
+    },
     name: []u8,
     @"piece length": u64,
     pieces: []u8,
@@ -1140,9 +1191,12 @@ test "decode_real_metainfo" {
     var r = Reader.fixed(slice);
     const decoded = (try decode(Mock, &r, &arena)).*;
 
-    try expect(decoded.info.files[0].length == 394589844);
-    try expect(mem.eql(u8, decoded.info.files[0].path[0], "Dive1"));
-    try expect(mem.eql(u8, decoded.info.files[0].path[1], "Voice.pac"));
+    const files = decoded.info.files_or_length.files;
+    // const files = decoded.info.files;
+
+    try expect(files[0].length == 394589844);
+    try expect(mem.eql(u8, files[0].path[0], "Dive1"));
+    try expect(mem.eql(u8, files[0].path[1], "Voice.pac"));
     try expect(decoded.info.@"piece length" == 4194304);
     try expect(decoded.info.pieces.len == 40220);
     try expect(decoded.info.pieces[0] == 0x8e);
