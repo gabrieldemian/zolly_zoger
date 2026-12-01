@@ -98,6 +98,7 @@ pub fn encode(comptime value: anytype, w: *Writer) !void {
         inline .int => try encode_int(value, w),
         inline .@"enum" => try encode_int(@backingInt(value), w),
         inline .@"struct" => try encode_dict(value, w),
+        inline .@"union" => try encode_union(value, w),
         inline .array => |arr| {
             // [32]u8 = string [:0]u8 = string
             if (arr.child == u8) return try encode_str(&value, w);
@@ -134,10 +135,7 @@ fn decode(comptime T: type, r: *Reader, arena: *Arena) !*T {
             return val;
         },
         inline .@"struct" => try decode_dict(T, r, arena),
-        inline .@"union" => {
-            print("am i reaching union?\n", .{});
-            return try decode_union(T, r, arena);
-        },
+        inline .@"union" => try decode_union_struct(T, r, arena),
         inline .array => |arr| {
             if (arr.sentinel() != null) return Error.NotSupported;
             // [32]u8 = string [:0]u8 = string
@@ -184,6 +182,21 @@ fn encode_list(comptime value: anytype, w: *Writer) !void {
     try w.writeByte('e');
 }
 
+fn encode_union(comptime u: anytype, w: *Writer) !void {
+    try bump_recursion();
+    defer dec_recursion();
+
+    try w.writeByte('d');
+
+    const name = @tagName(u);
+    const payload = @field(u, name);
+
+    try encode_str(name, w);
+    try encode(payload, w);
+
+    try w.writeByte('e');
+}
+
 fn encode_dict(comptime value: anytype, w: *Writer) !void {
     try bump_recursion();
     defer dec_recursion();
@@ -222,13 +235,9 @@ fn encode_int(value: anytype, w: *Writer) !void {
 fn decode_union(comptime T: type, r: *Reader, arena: *Arena, key: []u8) !*T {
     const my_union: *T = try arena.allocator().create(T);
     const tag_ = meta.stringToEnum(meta.Tag(T), key);
-
     if (tag_) |tag__| {
         switch (tag__) {
             inline else => |tag| {
-                // print("key {s}\n", .{key});
-                // print("tag_ {any}\n", .{tag_});
-                // print("@tagname {s}\n", .{@tagName(tag)});
                 const tag_type = @FieldType(T, @tagName(tag));
                 my_union.* = @unionInit(
                     T,
@@ -242,6 +251,54 @@ fn decode_union(comptime T: type, r: *Reader, arena: *Arena, key: []u8) !*T {
     return Error.MissingField;
 }
 
+fn decode_union_struct(comptime T: type, r: *Reader, arena: *Arena) !*T {
+    try bump_recursion();
+    defer dec_recursion();
+
+    if (r.seek >= r.buffer.len or r.buffer[r.seek] != 'd')
+        return Error.MalformedBuffer;
+
+    const U = @typeInfo(T).@"union";
+
+    // cursor at d3:foo
+    //           ^
+    _ = try r.takeByte();
+    // cursor at d3:foo
+    //            ^
+
+    const key = (try decode_str(r, arena)).*;
+    // cursor at d3:foo
+    //             ^
+
+    // advance into the value's first byte
+    _ = try r.takeByte();
+    // cursor at d3:foo
+    //              ^
+
+    var found = false;
+    var val: *T = undefined;
+    inline for (U.field_names) |n| {
+        // the key is a field of the struct `T`
+        if (mem.eql(u8, n, key)) {
+            val = try decode_union(T, r, arena, key);
+            found = true;
+            break;
+        }
+    }
+
+    // the key str didn't correspond to any key in the given struct `T`
+    if (!found) {
+        try skip_value(r);
+        if (r.seek + 1 >= r.buffer.len) return Error.MalformedBuffer;
+    }
+
+    // advance to next key's first byte, or to the dict's 'e'
+    // cursor at 3:foo
+    //           ^
+    if (try r.peekByte() != 'e') return Error.MalformedBuffer;
+    return val;
+}
+
 /// Dicts are encoded as `d<str><val>e`.
 /// For example: `d3:fooi2ee`.
 fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
@@ -253,7 +310,7 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
 
     var dict: *T = try arena.allocator().create(T);
     var seen: std.EnumSet(std.meta.FieldEnum(T)) = .empty;
-    const s = @typeInfo(T).@"struct";
+    const S = @typeInfo(T).@"struct";
     const F = meta.FieldEnum(T);
     var prev_key: ?[]const u8 = null;
 
@@ -284,7 +341,7 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
         prev_key = key;
 
         var found = false;
-        inline for (s.field_names, s.field_types) |n, t| {
+        inline for (S.field_names, S.field_types) |n, t| {
             if (!seen.contains(@field(F, n))) {
                 if (@typeInfo(t) == .@"union") {
                     @field(dict, n) = (try decode_union(t, r, arena, key)).*;
@@ -315,7 +372,8 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
         r.toss(1);
     } // end while (r.buffer[r.seek] != 'e')
 
-    if (seen.count() != s.field_names.len) return Error.MissingField;
+    if (try r.peekByte() != 'e') return Error.MalformedBuffer;
+    if (seen.count() != S.field_names.len) return Error.MissingField;
     return dict;
 }
 
@@ -643,6 +701,27 @@ test "encode_int_3" {
     var w = Writer.fixed(&buffer);
     try encode(v, &w);
     try expect(mem.eql(u8, &buffer, "i-30e"));
+}
+
+test "encode_union" {
+    const Tag = enum(u1) { a, b };
+    const U = union(Tag) {
+        a: u8,
+        b: *const [5:0]u8,
+    };
+    var buffer: [30]u8 = undefined;
+    var w = Writer.fixed(&buffer);
+    {
+        const v = U{ .a = 2 };
+        try encode(v, &w);
+        try expect(mem.eql(u8, w.buffered(), "d1:ai2ee"));
+    }
+    w.end = 0;
+    {
+        const v = U{ .b = "abcde" };
+        try encode(v, &w);
+        try expect(mem.eql(u8, w.buffered(), "d1:b5:abcdee"));
+    }
 }
 
 // ------
@@ -1203,4 +1282,18 @@ test "decode_real_metainfo" {
     try expect(decoded.info.pieces[1] == 0x62);
     try expect(decoded.info.pieces[2] == 0x4b);
     try expect(mem.eql(u8, decoded.info.name, "Abcdr Tre"));
+}
+
+test "decode_union" {
+    const Tag = enum(u1) { a, b };
+    const U = union(Tag) { a: u8, b: []u8 };
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const encoded = "d1:b5:abcdee";
+    var r = Reader.fixed(encoded);
+    const decoded = (try decode(U, &r, &arena)).*;
+
+    try expect(mem.eql(u8, decoded.b, "abcde"));
 }
