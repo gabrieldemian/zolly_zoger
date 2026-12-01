@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const mem = std.mem;
+const math = std.math;
 const Type = std.lang.Type;
 const print = std.debug.print;
 const Reader = std.Io.Reader;
@@ -67,9 +68,6 @@ fn size_of(comptime value: anytype) !usize {
             return count;
         },
         inline .pointer => |p| {
-            // if (p.size == .one) {
-            //     return size_of(p.child);
-            // }
             if (p.child == u8) return get_num_digits(value.len) + 1 + value.len;
             return switch (@typeInfo(p.child)) {
                 inline .array => |arr| {
@@ -174,16 +172,11 @@ fn decode(comptime T: type, r: *Reader, arena: *Arena) !*T {
 fn encode_list(comptime value: anytype, w: *Writer) !void {
     try bump_recursion();
     defer dec_recursion();
-
     try w.writeByte('l');
     inline for (value) |f| {
         try encode(f, w);
     }
     try w.writeByte('e');
-}
-
-fn string_alphabetically(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return mem.order(u8, lhs, rhs) == .lt;
 }
 
 fn encode_dict(comptime value: anytype, w: *Writer) !void {
@@ -195,7 +188,12 @@ fn encode_dict(comptime value: anytype, w: *Writer) !void {
 
     comptime var sorted: [Struct.field_names.len][]const u8 = undefined;
     comptime @memcpy(&sorted, Struct.field_names);
-    comptime mem.sortUnstable([]const u8, &sorted, {}, string_alphabetically);
+    comptime mem.sortUnstable([]const u8, &sorted, {}, struct {
+        // alphabetically
+        fn sort(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.sort);
 
     inline for (sorted) |name| {
         try encode_str(name, w);
@@ -222,8 +220,7 @@ fn decode_dict(comptime T: type, r: *Reader, arena: *Arena) !*T {
     try bump_recursion();
     defer dec_recursion();
 
-    // if (r.seek >= r.buffer.len or r.buffer[r.seek] != 'd') return Error.MalformedBuffer;
-    if (r.seek >= r.buffer.len) return Error.MalformedBuffer;
+    if (r.seek >= r.buffer.len or r.buffer[r.seek] != 'd') return Error.MalformedBuffer;
 
     var dict: *T = try arena.allocator().create(T);
     var seen: std.EnumSet(std.meta.FieldEnum(T)) = .empty;
@@ -311,8 +308,7 @@ fn decode_list(comptime Child: type, r: *Reader, arena: *Arena) !*[]Child {
         return Error.MalformedBuffer;
     }
 
-    const gpa = arena.allocator();
-    var arr = try std.ArrayList(Child).initCapacity(gpa, 0);
+    var arr = try std.ArrayList(Child).initCapacity(arena.allocator(), 0);
 
     if (data[1] == 'e') {
         r.toss(1);
@@ -335,6 +331,7 @@ fn decode_list(comptime Child: type, r: *Reader, arena: *Arena) !*[]Child {
         try arr.append(arena.allocator(), (try decode(Child, r, arena)).*);
     }
 
+    _ = try r.peekByte();
     r.toss(1);
     if (r.buffer[r.seek] != 'e') {
         return Error.MalformedBuffer;
@@ -416,7 +413,7 @@ fn decode_int(comptime T: type, r: *Reader, arena: *Arena) !*T {
             if (negate and !seen_digit) return Error.LeadingZero;
             if (!seen_digit) leading_zero = true;
             seen_digit = true;
-            result.* = try std.math.mul(U, result.*, 10);
+            result.* = try math.mul(U, result.*, 10);
             if (r.seek + 1 == r.buffer.len) return Error.OutOfBounds;
             r.toss(1);
             continue :sw r.buffer[r.seek];
@@ -424,8 +421,8 @@ fn decode_int(comptime T: type, r: *Reader, arena: *Arena) !*T {
         '1'...'9' => |c| {
             if (leading_zero) return Error.LeadingZero;
             seen_digit = true;
-            result.* = try std.math.mul(U, result.*, 10);
-            result.* = try std.math.add(U, result.*, c - '0');
+            result.* = try math.mul(U, result.*, 10);
+            result.* = try math.add(U, result.*, c - '0');
             if (r.seek + 1 == r.buffer.len) return Error.OutOfBounds;
             r.toss(1);
             continue :sw r.buffer[r.seek];
@@ -447,11 +444,11 @@ fn decode_int(comptime T: type, r: *Reader, arena: *Arena) !*T {
             signed.* = @intCast(result.*);
             return signed;
         }
-        const is_limit = result.* == @abs(std.math.minInt(T));
+        const is_limit = result.* == @abs(math.minInt(T));
         if (is_limit) {
             result.* = result.* - 1;
         }
-        signed.* = try std.math.negateCast(@as(T, @intCast(result.*)));
+        signed.* = try math.negateCast(@as(T, @intCast(result.*)));
         if (is_limit) {
             signed.* = signed.* - 1;
         }
@@ -484,7 +481,7 @@ fn bump_recursion() !void {
     if (recursion_i == RECURSION_LIMIT) {
         return Error.ReachedRecursionLimit;
     }
-    recursion_i = std.math.add(@TypeOf(recursion_i), recursion_i, 1) catch {
+    recursion_i = math.add(@TypeOf(recursion_i), recursion_i, 1) catch {
         recursion_i = 0;
         return error.Overflow;
     };
@@ -702,6 +699,32 @@ test "decode_dict_missing_1" {
     try expect(err == Error.MissingField);
 }
 
+test "decode_dict_empty_1" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const MyDict = struct {
+        foo: u8,
+        bar: u32,
+        zip: [7]u8,
+    };
+    const encoded = "de";
+    var r = Reader.fixed(encoded);
+    const decoded = decode(MyDict, &r, &arena);
+    try expect(decoded == Error.MissingField);
+}
+
+test "decode_dict_empty_2" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const MyDict = struct {};
+    const encoded = "de";
+    var r = Reader.fixed(encoded);
+    _ = (try decode(MyDict, &r, &arena)).*;
+    try expect(r.seek == encoded.len - 1);
+}
+
 // Ignore unknown keys as long as they are sorted and unique
 test "decode_dict_ignore_1" {
     const alloc = std.testing.allocator;
@@ -884,8 +907,7 @@ test "decode_arr_str_1" {
     try expect(r.seek == encoded.len - 1);
 }
 
-// Test numbers not close to the max
-test "decode_u8" {
+test "decode_u8_1" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -893,6 +915,28 @@ test "decode_u8" {
     var r = Reader.fixed(encoded);
     const num = try decode(u8, &r, &arena);
     try expect(num.* == 50);
+    try expect(r.seek == encoded.len - 1);
+}
+
+test "decode_u8_2" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const encoded = "i0e";
+    var r = Reader.fixed(encoded);
+    const num = try decode(u8, &r, &arena);
+    try expect(num.* == 0);
+    try expect(r.seek == encoded.len - 1);
+}
+
+test "decode_u8_3" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const encoded = "i255e";
+    var r = Reader.fixed(encoded);
+    const num = try decode(u8, &r, &arena);
+    try expect(num.* == 255);
     try expect(r.seek == encoded.len - 1);
 }
 
@@ -973,8 +1017,6 @@ test "decode_zero" {
     try expect(num.* == 0);
     try expect(r.seek == encoded.len - 1);
 }
-
-// Test errors
 
 test "decode_leading_zero_1" {
     const alloc = std.testing.allocator;
